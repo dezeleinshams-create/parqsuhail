@@ -4200,16 +4200,50 @@ async function getFileSHA(token, path) {
   return null;
 }
 
-async function publishToGitHub(isAuto) {
-  var token = getGithubToken();
-  if (!token) {
-    if (!isAuto) {
-      showToast('⚙️ يرجى إعداد GitHub Token أولاً من تبويب "النشر على الموقع"');
-      switchTab('github');
-    }
-    return;
-  }
+var SUPABASE_URL = 'https://zyyivzdhkdphlwxansfw.supabase.co';
+var SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_XLmWlc7FTByUHea7_gTkhQ_7-qURTym';
 
+async function loadOverridesFromSupabase() {
+  try {
+    var res = await fetch(SUPABASE_URL + '/rest/v1/product_overrides?select=*', {
+      headers: {
+        'apikey': SUPABASE_PUBLISHABLE_KEY,
+        'Authorization': 'Bearer ' + SUPABASE_PUBLISHABLE_KEY
+      },
+      cache: 'no-store'
+    });
+    if (!res.ok) return;
+    var overrides = await res.json();
+    if (!Array.isArray(overrides) || overrides.length === 0) return;
+
+    var map = {};
+    overrides.forEach(function(o) { map[o.id] = o; });
+    var updated = false;
+    (storeProducts || []).forEach(function(p) {
+      var o = map[p.id];
+      if (!o) return;
+      if (o.price !== null && o.price !== undefined) { p.price = Number(o.price); updated = true; }
+      if (o.old_price !== null && o.old_price !== undefined) { p.oldPrice = Number(o.old_price); updated = true; }
+      if (o.stock !== null && o.stock !== undefined) { p.stock = Number(o.stock); updated = true; }
+      if (o.hidden !== null && o.hidden !== undefined) { p.hidden = Boolean(o.hidden); updated = true; }
+      if (o.discount !== null && o.discount !== undefined) { p.discount = o.discount; updated = true; }
+      if (o.badge !== null && o.badge !== undefined) { p.badge = o.badge; updated = true; }
+      if (o.name) { p.name = o.name; updated = true; }
+    });
+    if (updated) {
+      localStorage.setItem('barq_products', JSON.stringify(storeProducts));
+      if (typeof renderTable === 'function') renderTable();
+      if (typeof updateStats === 'function') updateStats();
+      addDeployLog('✅ تم تحميل آخر الأسعار من Supabase (' + overrides.length + ' صنف)');
+    }
+  } catch(e) {
+    console.warn('Supabase load skipped:', e);
+  }
+}
+
+setTimeout(loadOverridesFromSupabase, 600);
+
+async function publishToGitHub(isAuto) {
   // Safety merge before publishing: ensure we never publish less than the master catalog
   var master = getMasterCatalog();
   if (master.length > 0 && (!storeProducts || storeProducts.length < master.length)) {
@@ -4228,41 +4262,49 @@ async function publishToGitHub(isAuto) {
   }
 
   var btn = document.getElementById('github-publish-btn');
-  if (btn) { btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري النشر (' + storeProducts.length + ' صنف)...'; btn.disabled = true; }
-  if (isAuto) showToast('☁️ جاري الحفظ والنشر التلقائي على الموقع (' + storeProducts.length + ' صنف)...');
+  if (btn) { btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري الحفظ في Supabase (' + storeProducts.length + ' صنف)...'; btn.disabled = true; }
+  if (isAuto) showToast('☁️ جاري الحفظ والمزامنة التلقائية عبر Supabase (' + storeProducts.length + ' صنف)...');
 
   try {
-    // 1. Build new data.js content
-    var content = buildDataJsContent(storeProducts);
-    // Safe base64 encoding that handles Arabic/Unicode
-    var encoded = btoa(encodeURIComponent(content).replace(/%([0-9A-F]{2})/g, function(match, p1) {
-      return String.fromCharCode('0x' + p1);
-    }));
+    var nowIso = new Date().toISOString();
+    var payload = storeProducts.map(function(p) {
+      return {
+        id: String(p.id),
+        price: (p.price !== undefined && p.price !== null && p.price !== '') ? Number(p.price) : null,
+        old_price: (p.oldPrice !== undefined && p.oldPrice !== null && p.oldPrice !== '') ? Number(p.oldPrice) : null,
+        stock: (p.stock !== undefined && p.stock !== null && p.stock !== '') ? parseInt(p.stock, 10) : null,
+        hidden: Boolean(p.hidden),
+        discount: p.discount || null,
+        badge: p.badge || null,
+        name: p.name || null,
+        updated_at: nowIso
+      };
+    });
 
-    // 2. Get fresh SHA right before pushing
-    var sha = await getFileSHA(token, GITHUB_DATA_FILE);
-    if (!sha) {
-      showToast('❌ تعذّر جلب SHA من GitHub - تحقق من صلاحيات الـ Token وحاول مجدداً');
-      addDeployLog('❌ فشل جلب SHA بعد 3 محاولات - يُرجى التحقق من التوكن');
-      if (btn) { btn.disabled = false; }
-      return;
-    }
+    var res = await fetch(SUPABASE_URL + '/rest/v1/product_overrides?on_conflict=id', {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_PUBLISHABLE_KEY,
+        'Authorization': 'Bearer ' + SUPABASE_PUBLISHABLE_KEY,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates,return=minimal'
+      },
+      body: JSON.stringify(payload)
+    });
 
-    // 3. Try push - if SHA conflict, retry once with fresh SHA
-    var result = await tryGitHubPush(token, encoded, sha, 1);
-
-    if (result.ok) {
+    if (res.ok) {
       localStorage.removeItem('barq_unpublished');
       updatePublishBtnState();
-      showToast('🚀 تم الحفظ والنشر التلقائي على barqsuhail.com بنجاح! (' + storeProducts.length + ' صنف)');
-      addDeployLog('✅ نُشر بنجاح: ' + storeProducts.length + ' صنف على barqsuhail.com');
+      showToast('🚀 تم حفظ ونشر الأسعار على الموقع فوراً عبر Supabase! (' + payload.length + ' صنف)');
+      addDeployLog('✅ نُشر بنجاح في Supabase: ' + payload.length + ' صنف (بدون الحاجة لـ GitHub Token)');
     } else {
-      showToast('❌ فشل النشر: ' + result.error);
-      addDeployLog('❌ فشل النشر: ' + result.error);
+      var errText = await res.text();
+      showToast('❌ فشل الحفظ في Supabase: HTTP ' + res.status);
+      addDeployLog('❌ فشل الحفظ في Supabase: HTTP ' + res.status + ' - ' + errText.slice(0, 180));
     }
   } catch(e) {
-    showToast('❌ خطأ في الاتصال: ' + e.message);
-    addDeployLog('❌ خطأ في الاتصال: ' + e.message);
+    showToast('❌ خطأ في الاتصال بـ Supabase: ' + e.message);
+    addDeployLog('❌ خطأ في الاتصال بـ Supabase: ' + e.message);
   }
 
   if (btn) { btn.disabled = false; }

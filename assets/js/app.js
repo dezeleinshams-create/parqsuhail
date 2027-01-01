@@ -345,10 +345,54 @@ try {
   localStorage.removeItem("barq_theme_config");
 } catch(e) {}
 
+const SUPABASE_URL = "https://zyyivzdhkdphlwxansfw.supabase.co";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_XLmWlc7FTByUHea7_gTkhQ_7-qURTym";
+
 function getProducts() {
   const list = (typeof INITIAL_PRODUCTS !== "undefined" && Array.isArray(INITIAL_PRODUCTS)) ? INITIAL_PRODUCTS : [];
   return list.filter(p => p && p.hidden !== true);
 }
+
+async function syncProductsFromSupabase() {
+  if (typeof INITIAL_PRODUCTS === "undefined" || !Array.isArray(INITIAL_PRODUCTS)) return;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/product_overrides?select=*`, {
+      headers: {
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": `Bearer ${SUPABASE_PUBLISHABLE_KEY}`
+      },
+      cache: "no-store"
+    });
+    if (!res.ok) return;
+    const overrides = await res.json();
+    if (!Array.isArray(overrides) || overrides.length === 0) return;
+
+    const map = new Map(overrides.map(o => [o.id, o]));
+    let changed = false;
+    INITIAL_PRODUCTS.forEach(p => {
+      const o = map.get(p.id);
+      if (!o) return;
+      if (o.price !== null && o.price !== undefined) { p.price = Number(o.price); changed = true; }
+      if (o.old_price !== null && o.old_price !== undefined) { p.oldPrice = Number(o.old_price); changed = true; }
+      if (o.stock !== null && o.stock !== undefined) { p.stock = Number(o.stock); changed = true; }
+      if (o.hidden !== null && o.hidden !== undefined) { p.hidden = Boolean(o.hidden); changed = true; }
+      if (o.discount !== null && o.discount !== undefined) { p.discount = o.discount; changed = true; }
+      if (o.badge !== null && o.badge !== undefined) { p.badge = o.badge; changed = true; }
+      if (o.name) { p.name = o.name; changed = true; }
+    });
+
+    if (changed) {
+      if (typeof updateCategoryPillCounts === "function") updateCategoryPillCounts();
+      if (typeof renderProducts === "function") renderProducts();
+    }
+  } catch (e) {
+    console.warn("Supabase price sync skipped:", e);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  syncProductsFromSupabase();
+});
 
 // Update count badges on category pills
 function updateCategoryPillCounts() {
